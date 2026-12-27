@@ -1,0 +1,5 @@
+Package {
+    name: "bloodgpt"
+    version: "0.1.0"
+    entry: "bloodgpt.main"
+}

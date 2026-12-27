@@ -1,0 +1,300 @@
+namespace bloodgpt
+
+priv const WIDTH: u64 = 12
+priv const CONTEXT: u64 = 8
+
+// Each scalar records its two inputs and local derivatives. A vector
+// in the model holds indices into this tape, so shared weights stay shared.
+@derive(Copy)
+priv struct Node { x: f64, grad: f64 = 0.0, a: u64 = 0, b: u64 = 0, da: f64 = 0.0, db: f64 = 0.0 }
+priv struct Tape { nodes: Vec<Node>, weights: u64 = 0 }
+
+priv fn Tape.push(mut t: Tape, n: Node) -> u64 {
+    t.nodes.push(n)
+    t.nodes.len() - 1
+}
+
+priv fn Tape.add(mut t: Tape, a: u64, b: u64) -> u64 {
+    let x = t.nodes[a].x + t.nodes[b].x
+    t.push(Node { x, a, b, da: 1.0, db: 1.0 })
+}
+
+priv fn Tape.mul(mut t: Tape, a: u64, b: u64) -> u64 {
+    let x = t.nodes[a].x
+    let y = t.nodes[b].x
+    t.push(Node { x: x * y, a, b, da: y, db: x })
+}
+
+priv fn Tape.scale(mut t: Tape, a: u64, k: f64) -> u64 {
+    let x = t.nodes[a].x * k
+    t.push(Node { x, a, da: k })
+}
+
+priv fn Tape.backward(mut t: Tape, loss: u64) {
+    t.nodes[loss].grad = 1.0
+    let i = t.nodes.len()
+    while i > t.weights {
+        i -= 1
+        let n = t.nodes[i]
+        t.nodes[n.a].grad += n.da * n.grad
+        t.nodes[n.b].grad += n.db * n.grad
+    }
+}
+
+priv fn Tape.dot(mut t: Tape, a: Vec<u64>, b: Vec<u64>) -> u64 {
+    let sum = t.mul(a[0], b[0])
+    for i in 1..a.len() {
+        let term = t.mul(a[i], b[i])
+        sum = t.add(sum, term)
+    }
+    sum
+}
+
+priv fn Tape.linear(mut t: Tape, w: Vec<Vec<u64>>, x: Vec<u64>) -> Vec<u64> {
+    let y: Vec<u64> = []
+    for row in w { y.push(t.dot(row, x)) }
+    y
+}
+
+priv fn Tape.plus(mut t: Tape, a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let y: Vec<u64> = []
+    for i in 0..a.len() { y.push(t.add(a[i], b[i])) }
+    y
+}
+
+priv fn Tape.norm(mut t: Tape, x: Vec<u64>) -> Vec<u64> {
+    let sum = t.dot(x, x)
+    let k = 1.0 / x.len().to_f64()
+    let r = 1.0 / (k * t.nodes[sum].x + 0.00001).sqrt()
+    let inv = t.push(Node { x: r, a: sum, da: -0.5 * k * r * r * r })
+    let y: Vec<u64> = []
+    for a in x { y.push(t.mul(a, inv)) }
+    y
+}
+
+priv fn Tape.softmax(mut t: Tape, logits: Vec<u64>) -> Vec<u64> {
+    let peak = t.nodes[logits[0]].x
+    for a in logits { peak = peak.max(t.nodes[a].x) }
+    let sum = t.push(Node { x: 0.0 })
+    let p: Vec<u64> = []
+    for a in logits {
+        let x = (t.nodes[a].x - peak).exp()
+        let e = t.push(Node { x, a, da: x })
+        p.push(e)
+        sum = t.add(sum, e)
+    }
+    let r = 1.0 / t.nodes[sum].x
+    let inv = t.push(Node { x: r, a: sum, da: -r * r })
+    for i in 0..p.len() { p[i] = t.mul(p[i], inv) }
+    p
+}
+
+priv fn random(mut seed: u64) -> f64 {
+    seed = seed * 16807 % 2147483647
+    seed.to_f64() / 2147483647.0
+}
+
+priv fn Tape.matrix(mut t: Tape, rows: u64, cols: u64, mut seed: u64) -> Vec<Vec<u64>> {
+    let w: Vec<Vec<u64>> = []
+    for i in 0..rows {
+        let row: Vec<u64> = []
+        for j in 0..cols {
+            row.push(t.push(Node { x: (random(mut seed) - 0.5) * 0.5 }))
+        }
+        w.push(move row)
+    }
+    w
+}
+
+priv struct GPT {
+    token: Vec<Vec<u64>>, position: Vec<Vec<u64>>,
+    query: Vec<Vec<u64>>, key: Vec<Vec<u64>>, value: Vec<Vec<u64>>, projection: Vec<Vec<u64>>,
+    up: Vec<Vec<u64>>, down: Vec<Vec<u64>>, head: Vec<Vec<u64>>
+}
+
+priv fn GPT.new(mut t: Tape, vocab: u64) -> GPT {
+    let seed: u64 = 42
+    let model = GPT {
+        token: t.matrix(vocab, WIDTH, mut seed),
+        position: t.matrix(CONTEXT, WIDTH, mut seed),
+        query: t.matrix(WIDTH, WIDTH, mut seed),
+        key: t.matrix(WIDTH, WIDTH, mut seed),
+        value: t.matrix(WIDTH, WIDTH, mut seed),
+        projection: t.matrix(WIDTH, WIDTH, mut seed),
+        up: t.matrix(2 * WIDTH, WIDTH, mut seed),
+        down: t.matrix(WIDTH, 2 * WIDTH, mut seed),
+        head: t.matrix(vocab, WIDTH, mut seed)
+    }
+    t.weights = t.nodes.len()
+    model
+}
+
+// Append one key and value before each query. Future positions never enter its softmax.
+priv fn GPT.forward(m: GPT, mut t: Tape, ids: Vec<u64>) -> Vec<Vec<u64>> {
+    t.nodes.truncate(t.weights)
+    let keys: Vec<Vec<u64>> = []
+    let values: Vec<Vec<u64>> = []
+    let predictions: Vec<Vec<u64>> = []
+    for i in 0..ids.len() {
+        let x = t.plus(m.token[ids[i]], m.position[i])
+        let h = t.norm(x)
+        let q = t.linear(m.query, h)
+        keys.push(t.linear(m.key, h))
+        values.push(t.linear(m.value, h))
+        let scores: Vec<u64> = []
+        for key in keys {
+            let score = t.dot(q, key)
+            scores.push(t.scale(score, 1.0 / WIDTH.to_f64().sqrt()))
+        }
+        let attention = t.softmax(scores)
+        let context: Vec<u64> = []
+        for j in 0..WIDTH {
+            let column: Vec<u64> = []
+            for v in values { column.push(v[j]) }
+            context.push(t.dot(attention, column))
+        }
+        let projected = t.linear(m.projection, context)
+        let residual = t.plus(x, projected)
+        let normalized = t.norm(residual)
+        let hidden = t.linear(m.up, normalized)
+        for j in 0..hidden.len() {
+            let a = hidden[j]
+            let y = t.nodes[a].x.tanh()
+            hidden[j] = t.push(Node { x: y, a, da: 1.0 - y * y })
+        }
+        let ff = t.linear(m.down, hidden)
+        let output = t.plus(residual, ff)
+        let final = t.norm(output)
+        let logits = t.linear(m.head, final)
+        predictions.push(t.softmax(logits))
+    }
+    predictions
+}
+
+priv fn GPT.loss(m: GPT, mut t: Tape, data: Vec<u64>, start: u64) -> u64 {
+    let p = m.forward(mut t, data.slice(start, start + CONTEXT))
+    let sum = t.push(Node { x: 0.0 })
+    for i in 0..CONTEXT {
+        let a = p[i][data[start + i + 1]]
+        let prob = t.nodes[a].x
+        let nll = t.push(Node { x: -prob.ln(), a, da: -1.0 / prob })
+        sum = t.add(sum, nll)
+    }
+    t.scale(sum, 1.0 / CONTEXT.to_f64())
+}
+
+priv fn GPT.evaluate(m: GPT, mut t: Tape, data: Vec<u64>) -> f64 {
+    let total = 0.0
+    let count = data.len() - CONTEXT
+    for start in 0..count {
+        let loss = m.loss(mut t, data, start)
+        total += t.nodes[loss].x
+    }
+    total / count.to_f64()
+}
+
+priv fn Tape.step(mut t: Tape, lr: f64) {
+    for i in 0..t.weights {
+        let g = t.nodes[i].grad
+        t.nodes[i].x -= lr * g
+        t.nodes[i].grad = 0.0
+    }
+}
+
+priv fn GPT.train(m: GPT, mut t: Tape, data: Vec<u64>, steps: u64) {
+    let seed: u64 = 123
+    for i in 0..steps {
+        let start = (random(mut seed) * (data.len() - CONTEXT).to_f64()).to_u64()
+        let loss = m.loss(mut t, data, start)
+        t.backward(loss)
+        t.step(0.08)
+    }
+}
+
+priv fn GPT.sample(m: GPT, mut t: Tape, chars: Vec<std.text.Char>) -> str {
+    let ids: Vec<u64> = [0]
+    let seed: u64 = 17
+    let text = ""
+    for i in 0..120 {
+        std.text.push_char(mut text, chars[ids[i]])
+        let n = ids.len()
+        let start = if n > CONTEXT { n - CONTEXT } else { 0 }
+        let p = m.forward(mut t, ids.slice(start, n))
+        let row = p.len() - 1
+        let draw = random(mut seed)
+        let j: u64 = 0
+        while j + 1 < chars.len() && draw > t.nodes[p[row][j]].x {
+            draw -= t.nodes[p[row][j]].x
+            j += 1
+        }
+        ids.push(j)
+    }
+    text
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("tiny.txt")?
+    let chars: Vec<std.text.Char> = []
+    let data: Vec<u64> = []
+    for c in text.chars() {
+        let i: u64 = 0
+        while i < chars.len() && chars[i] != c { i += 1 }
+        if i == chars.len() { chars.push(c) }
+        data.push(i)
+    }
+    if data.len() <= CONTEXT {
+        std.sys.Stdio.write_out("Need at least ${CONTEXT + 1} characters.\n")?
+        return
+    }
+    let t = Tape { nodes: [] }
+    let model = GPT.new(mut t, chars.len())
+    std.sys.Stdio.write_out("${t.weights} weights, initial loss ${model.evaluate(mut t, data)}\n")?
+    model.train(mut t, data, 2000)
+    std.sys.Stdio.write_out("final loss ${model.evaluate(mut t, data)}\n${model.sample(mut t, chars)}\n")?
+}
+
+test "changing the suffix leaves every prefix probability unchanged" {
+    let t = Tape { nodes: [] }
+    let m = GPT.new(mut t, 3)
+    let p = m.forward(mut t, [0, 1, 2, 0])
+    let before: Vec<f64> = []
+    for row in p {
+        for a in row { before.push(t.nodes[a].x) }
+    }
+    let q = m.forward(mut t, [0, 1, 0, 1])
+    for i in 0..2 {
+        for j in 0..3 {
+            assert before[i * 3 + j] == t.nodes[q[i][j]].x
+        }
+    }
+    assert before[6] != t.nodes[q[2][0]].x
+}
+
+test "backward matches central differences for every weight" {
+    let t = Tape { nodes: [] }
+    let m = GPT.new(mut t, 3)
+    let data: Vec<u64> = [0, 1, 2, 0, 2, 1, 1, 0, 2]
+    let loss = m.loss(mut t, data, 0)
+    t.backward(loss)
+    let eps = 0.00001
+    for i in 0..t.weights {
+        let w = t.nodes[i]
+        t.nodes[i].x = w.x + eps
+        let hi = m.loss(mut t, data, 0)
+        let upper = t.nodes[hi].x
+        t.nodes[i].x = w.x - eps
+        let lo = m.loss(mut t, data, 0)
+        let numeric = (upper - t.nodes[lo].x) / (2.0 * eps)
+        t.nodes[i].x = w.x
+        assert (numeric - w.grad).abs() < 0.000001
+    }
+}
+
+test "SGD learns a repeating sequence" {
+    let t = Tape { nodes: [] }
+    let m = GPT.new(mut t, 3)
+    let data: Vec<u64> = [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2]
+    let initial = m.evaluate(mut t, data)
+    m.train(mut t, data, 50)
+    assert m.evaluate(mut t, data) < initial * 0.5
+}
